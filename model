@@ -1,0 +1,526 @@
+
+from typing import Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+class CASE(nn.Module):
+    def __init__(self, scales=[1,2,3], beta=0.5, c=15):
+        super().__init__()
+        self.scales = scales
+        self.beta = beta
+        self.c = c
+
+        self.avg = nn.AvgPool2d(9, stride=1, padding=4)
+
+        # Hessian kernels
+        kernel_xx = torch.tensor([[1,-2,1],
+                                  [2,-4,2],
+                                  [1,-2,1]], dtype=torch.float32)/4
+        kernel_yy = kernel_xx.T
+        kernel_xy = torch.tensor([[1,0,-1],
+                                  [0,0,0],
+                                  [-1,0,1]], dtype=torch.float32)/4
+
+        self.register_buffer("kernel_xx", kernel_xx[None,None])
+        self.register_buffer("kernel_yy", kernel_yy[None,None])
+        self.register_buffer("kernel_xy", kernel_xy[None,None])
+
+    def gaussian_blur(self, x, sigma):
+        k = int(2 * math.ceil(3 * sigma) + 1)
+        p = k // 2
+        t = torch.arange(-p, p+1, device=x.device).float()
+        g = torch.exp(-(t**2)/(2*sigma**2))
+        g = g / g.sum()
+
+        gx = g.view(1,1,1,-1)
+        gy = g.view(1,1,-1,1)
+
+        C = x.shape[1]
+        x = F.conv2d(x, gx.expand(C,1,1,-1), padding=(0,p), groups=C)
+        x = F.conv2d(x, gy.expand(C,1,-1,1), padding=(p,0), groups=C)
+        return x
+
+    def compute_structure(self, x):
+        ch = x[:,0:1]
+
+        Dxx = F.conv2d(ch, self.kernel_xx, padding=1)
+        Dyy = F.conv2d(ch, self.kernel_yy, padding=1)
+        Dxy = F.conv2d(ch, self.kernel_xy, padding=1)
+
+        tmp = torch.sqrt((Dxx-Dyy)**2 + 4*Dxy**2 + 1e-12)
+
+        l1 = 0.5*(Dxx+Dyy+tmp)
+        l2 = 0.5*(Dxx+Dyy-tmp)
+
+        l1 = torch.abs(l1)
+        l2 = torch.abs(l2)
+
+        rb = torch.min(l1,l2)/(torch.max(l1,l2)+1e-12)
+        s = torch.sqrt(l1**2+l2**2)
+
+        v = torch.exp(-rb**2/(2*self.beta**2)) * \
+            (1 - torch.exp(-s**2/(2*self.c**2)))
+
+        return v.clamp(0,1)
+
+    def tumor_prior(self, x):
+ 
+        dark = 1 - x
+
+        local = self.avg(x)
+        contrast = torch.abs(x - local)
+
+        prior = dark * contrast
+        prior = prior / (prior.max() + 1e-8)
+
+        return prior
+
+    def forward(self, x):
+        responses = []
+
+        for sigma in self.scales:
+            blur = self.gaussian_blur(x, sigma)
+            responses.append(self.compute_structure(blur))
+
+        structure = torch.max(torch.stack(responses,0), dim=0)[0]
+
+        prior = self.tumor_prior(x)
+
+        out = structure * prior
+        out = out.mean(dim=1, keepdim=True)  # 或 out[:, 0:1, :, :]
+        return out.clamp(0, 1)
+
+
+
+class DoubleConv(nn.Module):
+    """(conv => BN => ReLU) * 2"""
+    def __init__(self, in_ch: int, out_ch: int, mid_ch: Optional[int] = None):
+        super().__init__()
+        if not mid_ch:
+            mid_ch = out_ch
+        self.double_conv = nn.Sequential(
+            nn.Conv2d(in_ch, mid_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(mid_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.double_conv(x)
+
+
+class Down(nn.Module):
+    """Downscaling with maxpool then double conv"""
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.maxpool_conv = nn.Sequential(
+            nn.MaxPool2d(2),
+            DoubleConv(in_ch, out_ch)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.maxpool_conv(x)
+
+
+class Up(nn.Module):
+    """Upscaling then double conv. Either transposed conv or bilinear upsample + conv"""
+    def __init__(self, in_ch: int, out_ch: int, bilinear: bool = True):
+        super().__init__()
+
+        # in_ch is num channels from concatenation (usually prev_channels + skip_channels)
+        if bilinear:
+            self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+            # after upsampling we reduce channels with a conv layer in DoubleConv
+            self.conv = DoubleConv(in_ch, out_ch, mid_ch=in_ch // 2)
+        else:
+            # use ConvTranspose2d to upsample and reduce channels
+            self.up = nn.ConvTranspose2d(in_ch // 2, in_ch // 2, kernel_size=2, stride=2)
+            self.conv = DoubleConv(in_ch, out_ch)
+
+        self.cgsf = CrossGatedSkipFusion(in_ch // 2, in_ch)
+
+    def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+        """
+        x1: from previous layer (decoder), x2: skip connection from encoder
+        """
+        if isinstance(self.up, nn.Upsample):
+            x1 = self.up(x1)
+        else:
+            x1 = self.up(x1)
+
+        # input sizes might differ by 1 due to pooling rounding — center crop x2 if needed
+        diff_y = x2.size(2) - x1.size(2)
+        diff_x = x2.size(3) - x1.size(3)
+
+        if diff_y != 0 or diff_x != 0:
+            x1 = F.pad(x1, [diff_x // 2, diff_x - diff_x // 2,
+                            diff_y // 2, diff_y - diff_y // 2])
+
+        # concatenate along channel axis
+        #x = torch.cat([x2, x1], dim=1)
+        x = self.cgsf(x1, x2)
+        return self.conv(x)
+
+
+class OutConv(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+class CrossGatedSkipFusion(nn.Module):
+    """
+    Cross-Gated Skip Fusion (CGSF)
+
+
+    def __init__(self, inc, outc):
+        super().__init__()
+
+ 
+        self.gate_enc = nn.Sequential(
+            nn.Conv2d(inc * 2, inc, 1, bias=False),
+            nn.BatchNorm2d(inc),
+            nn.Sigmoid()
+        )
+
+
+        self.gate_dec = nn.Sequential(
+            nn.Conv2d(inc * 2, inc, 1, bias=False),
+            nn.BatchNorm2d(inc),
+            nn.Sigmoid()
+        )
+
+
+        self.fusion = nn.Sequential(
+            nn.Conv2d(inc * 2, outc, 3, padding=1, bias=False),
+            nn.BatchNorm2d(outc),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, dec, enc):
+
+        enc_gate = self.gate_enc(torch.cat([dec, enc], dim=1))
+        enc_refined = enc * enc_gate
+
+
+        dec_gate = self.gate_dec(torch.cat([dec, enc_refined], dim=1))
+        dec_refined = dec * dec_gate
+
+        out = self.fusion(torch.cat([dec_refined, enc_refined], dim=1))
+
+        return out
+
+class DepthwiseDoubleConv(nn.Module):
+    def __init__(self, in_c, out_c):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_c, in_c, 3, padding=1, groups=in_c, bias=False),
+            nn.Conv2d(in_c, out_c, 1, bias=False),
+            nn.BatchNorm2d(out_c),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_c, out_c, 3, padding=1, groups=out_c, bias=False),
+            nn.Conv2d(out_c, out_c, 1, bias=False),
+            nn.BatchNorm2d(out_c),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class LightMFF1(nn.Module):
+    def __init__(self, c, reduction_ratio=8):
+        super().__init__()
+
+        self.alpha = nn.Parameter(torch.tensor(0.5))
+        self.beta = nn.Parameter(torch.tensor(0.5))
+
+        self.channel_attention = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(c, c // reduction_ratio, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c // reduction_ratio, c, 1, bias=False),
+            nn.Sigmoid()
+        )
+
+
+        self.bidirectional_attention = nn.Sequential(
+            nn.Conv2d(c * 2, c, 3, padding=1, bias=False),
+            nn.BatchNorm2d(c),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c, c, 1, bias=False),
+            nn.Sigmoid()
+        )
+
+        self.bn = nn.BatchNorm2d(c)
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x1, x2):
+
+        x = self.alpha * x1 + self.beta * x2
+
+        concat = torch.cat([x1, x2], dim=1)
+        bidirectional_weights = self.bidirectional_attention(concat)
+        x_bidirectional = x * bidirectional_weights
+
+        ca_weights = self.channel_attention(x_bidirectional)
+        x_attended = x_bidirectional * ca_weights
+
+        return self.act(self.bn(x_attended))
+
+
+class LightMFF(nn.Module):
+    def __init__(self, c, reduction_ratio=8):
+        super().__init__()
+
+        self.alpha = nn.Parameter(torch.tensor(0.5))
+        self.beta = nn.Parameter(torch.tensor(0.5))
+
+        self.channel_attention = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(c, c // reduction_ratio, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c // reduction_ratio, c, 1, bias=False),
+            nn.Sigmoid()
+        )
+
+        self.bn = nn.BatchNorm2d(c)
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x1, x2):
+        x = self.alpha * x1 + self.beta * x2
+
+
+        # ca_weights = self.channel_attention(x) + x
+        ca_weights = self.channel_attention(x)
+        x = x * ca_weights
+
+        return self.act(self.bn(x))
+
+class MultiScaleContextEnhancement(nn.Module):
+
+    def __init__(self, in_channels, reduction_ratio=16):
+        super().__init__()
+        self.in_channels = in_channels
+        self.reduction_ratio = reduction_ratio
+
+        self.branch1 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, 1, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        self.branch3 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        self.branch5 = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, 5, padding=2, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        self.branch_dilated = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, 3, padding=2, dilation=2, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+
+
+        self.channel_attention = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(in_channels * 4, in_channels * 4 // reduction_ratio, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(in_channels * 4 // reduction_ratio, in_channels * 4, 1, bias=False),
+            nn.Sigmoid()
+        )
+
+        self.fusion_conv = nn.Sequential(
+            nn.Conv2d(in_channels * 4, in_channels, 1, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        b1 = self.branch1(x)
+        b3 = self.branch3(x)
+        b5 = self.branch5(x)
+        bd = self.branch_dilated(x)
+
+        concat_features = torch.cat([b1, b3, b5, bd], dim=1)
+
+
+        channel_weights = self.channel_attention(concat_features)
+        weighted_features = concat_features * channel_weights
+
+
+        fused_features = self.fusion_conv(weighted_features)
+
+        return x + fused_features
+
+
+class EnhancedDecoderBlock(nn.Module):
+    """
+    """
+
+    def __init__(self, in_channels, out_channels, bilinear=True):
+        super().__init__()
+        self.up = Up(in_channels, out_channels, bilinear)
+
+        self.att_conv = nn.Conv2d(in_channels // 2, 1, kernel_size=1) 
+        self.msce = MultiScaleContextEnhancement(out_channels)
+
+    def forward(self, x1, x2):
+        x = self.up(x1, x2)
+        att = self.att_conv(x2)  # (B,1,H,W)
+        att = -1 * torch.sigmoid(att) + 1  # 1 - σ
+        att = F.interpolate(att, size=x.shape[2:], mode='bilinear', align_corners=True)
+        x = x * att.expand_as(x)
+        x = self.msce(x)
+        return x
+
+class MFF1MSCECGSF1casetiaoyue(nn.Module):
+    def __init__(self, n_channels=3, n_classes=1, bilinear=True, base_c=32):
+        super().__init__()
+        factor = 2 if bilinear else 1
+
+        self.case = CASE()
+
+
+        # 编码器（保持不变）
+        self.inc1 = DepthwiseDoubleConv(n_channels, base_c)
+        self.inc2 = DepthwiseDoubleConv(n_channels, base_c)
+        self.mff1 = LightMFF(base_c)
+
+
+        self.down1_1 = Down(base_c, base_c * 2)
+        self.down1_2 = Down(base_c, base_c * 2)
+        self.mff2 = LightMFF(base_c * 2)
+
+
+        self.down2_1 = Down(base_c * 2, base_c * 4)
+        self.down2_2 = Down(base_c * 2, base_c * 4)
+        self.mff3 = LightMFF(base_c * 4)
+
+
+        self.down3_1 = Down(base_c * 4, base_c * 8)
+        self.down3_2 = Down(base_c * 4, base_c * 8)
+        self.mff4 = LightMFF(base_c * 8)
+
+
+        self.down4_1 = Down(base_c * 8, base_c * 16 // factor)
+        self.down4_2 = Down(base_c * 8, base_c * 16 // factor)
+        self.mff5 = LightMFF1(base_c * 16 // factor)
+
+
+
+ 
+        self.bottleneck_msce = MultiScaleContextEnhancement(base_c * 16 // factor)
+
+        self.up1 = EnhancedDecoderBlock(base_c * 16, base_c * 8 // factor, bilinear)
+        self.up2 = EnhancedDecoderBlock(base_c * 8, base_c * 4 // factor, bilinear)
+        self.up3 = EnhancedDecoderBlock(base_c * 4, base_c * 2 // factor, bilinear)
+        self.up4 = EnhancedDecoderBlock(base_c * 2, base_c, bilinear)
+
+        self.outc = OutConv(base_c, n_classes)
+
+    def forward(self, x):
+        case_map = self.case(x)
+
+        x1_1 = self.inc1(x)
+        x1_2 = self.inc2(x)
+
+        x1 = self.mff1(x1_1, x1_2)
+
+        x2_1 = self.down1_1(x1_1)
+        x2_2 = self.down1_2(x1_2)
+        x2 = self.mff2(x2_1, x2_2)
+
+
+        x3_1 = self.down2_1(x2_1)
+        x3_2 = self.down2_2(x2_2)
+        x3 = self.mff3(x3_1, x3_2)
+
+
+        x4_1 = self.down3_1(x3_1)
+        x4_2 = self.down3_2(x3_2)
+        x4 = self.mff4(x4_1, x4_2)
+
+
+
+        x5_1 = self.down4_1(x4_1)
+        x5_2 = self.down4_2(x4_2)
+        x5 = self.mff5(x5_1, x5_2)
+        #print(case_map.shape)
+        case_x1 = F.interpolate(case_map, size=x1.shape[2:], mode='bilinear', align_corners=False)
+        case_x2 = F.interpolate(case_map, size=x2.shape[2:], mode='bilinear', align_corners=False)
+        case_x3 = F.interpolate(case_map, size=x3.shape[2:], mode='bilinear', align_corners=False)
+        case_x4 = F.interpolate(case_map, size=x4.shape[2:], mode='bilinear', align_corners=False)
+
+        x1 = x1 * (1 + case_x1)
+        x2 = x2 * (1 + case_x2)
+        x3 = x3 * (1 + case_x3)
+        x4 = x4 * (1 + case_x4)
+
+        x5 = self.bottleneck_msce(x5)
+
+        x = self.up1(x5, x4)
+
+
+        x = self.up2(x, x3)
+
+
+        x = self.up3(x, x2)
+        x = self.up4(x, x1)
+
+        main_out = self.outc(x)
+        return main_out
+
+
+    def initialize_weights(self):
+        """Initialize conv layers with Kaiming normal"""
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+
+if __name__ == "__main__":
+    model = MFF1MSCECGSF1casetiaoyue(n_channels=1, n_classes=1, base_c=32)
+    x = torch.randn(1, 1, 256, 256)
+
+    y = model(x)
+    print("Output shape:", y.shape)
+
+    # ================== 使用 thop 统计 FLOPs 和参数量 ==================
+    try:
+        from thop import profile, clever_format
+
+        flops, params = profile(model, inputs=(x, ), verbose=False)
+        flops, params = clever_format([flops, params], "%.3f")
+
+        print("\n========== Model Complexity ==========")
+        print(f"FLOPs : {flops}")
+        print(f"Params: {params}")
+        print("======================================\n")
+
+    except ImportError:
+        print("\n未安装 thop 库，请运行以下命令安装：")
+        print("pip install thop")
